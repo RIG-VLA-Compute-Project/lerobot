@@ -1045,16 +1045,24 @@ class LeRobotTrainingDataset(torch.utils.data.Dataset):
 
     # ---- Video query (parallel multi-camera) ----
 
+    def _stream_hw(self, vid_key: str, videos_hw: "dict[str, tuple[int, int]] | None" = None):
+        """The decode size of one stream: the per-call ``videos_hw`` where it names the stream, else the
+        construction-time one, else None (native)."""
+        if videos_hw is not None and vid_key in videos_hw:
+            return videos_hw[vid_key]
+        return self.videos_hw.get(vid_key, None) if self.videos_hw is not None else None
+
     def _decode_single_camera(
         self,
         vid_key: str,
         query_ts: list[float],
         episode_cache: dict,
+        videos_hw: "dict[str, tuple[int, int]] | None" = None,
     ) -> tuple[str, torch.Tensor]:
         from_timestamp = episode_cache["video_from_timestamps"][vid_key]
         shifted_query_ts = [from_timestamp + ts for ts in query_ts]
         video_path = episode_cache["video_paths"][vid_key]
-        video_hw = self.videos_hw.get(vid_key, None) if self.videos_hw is not None else None
+        video_hw = self._stream_hw(vid_key, videos_hw)
         frames = decode_video_frames(
             video_path,
             shifted_query_ts,
@@ -1069,12 +1077,13 @@ class LeRobotTrainingDataset(torch.utils.data.Dataset):
         self,
         query_timestamps: dict[str, list[float]],
         episode_cache: dict,
+        videos_hw: "dict[str, tuple[int, int]] | None" = None,
     ) -> dict[str, torch.Tensor]:
         items = list(query_timestamps.items())
 
         # Single camera: no thread-pool overhead.
         if len(items) <= 1:
-            return {k: v for k, v in (self._decode_single_camera(k, ts, episode_cache) for k, ts in items)}
+            return {k: v for k, v in (self._decode_single_camera(k, ts, episode_cache, videos_hw) for k, ts in items)}
 
         # Decide pool size: env var override, else one thread per camera
         # (capped at 8 to bound thread fan-out per worker).
@@ -1086,11 +1095,11 @@ class LeRobotTrainingDataset(torch.utils.data.Dataset):
             n_threads = 1  # negative => disable threading
 
         if n_threads <= 1:
-            return {k: v for k, v in (self._decode_single_camera(k, ts, episode_cache) for k, ts in items)}
+            return {k: v for k, v in (self._decode_single_camera(k, ts, episode_cache, videos_hw) for k, ts in items)}
 
         pool = self._get_decode_pool(n_threads)
         futures = [
-            pool.submit(self._decode_single_camera, k, ts, episode_cache)
+            pool.submit(self._decode_single_camera, k, ts, episode_cache, videos_hw)
             for k, ts in items
         ]
         return dict(_gather_all(futures))
@@ -1118,18 +1127,19 @@ class LeRobotTrainingDataset(torch.utils.data.Dataset):
         return ep_idx, {k: ts[k] for k in keys}
 
     def decode_video_groups(
-        self, episode_idx: int, groups: dict[str, list[list[float]]]
+        self, episode_idx: int, groups: dict[str, list[list[float]]], *,
+        videos_hw: "dict[str, tuple[int, int]] | None" = None,
     ) -> dict[str, tuple[torch.Tensor, list[list[int]], list[int]]]:
         """``{video key: (frames [U, C, H, W], sel, frame_ids)}`` for timestamp groups of one
         episode (``video_query_timestamps`` lists): each distinct frame of a stream decoded
         once (``decode_video_frame_groups``); ``frames[sel[g]]`` is what ``__getitem__``
-        would have decoded for group g. Streams run on the decode thread pool like
-        ``_query_videos``."""
+        would have decoded for group g (with the same ``videos_hw``). Streams run on the
+        decode thread pool like ``_query_videos``."""
         episode_cache = self._get_current_episode_cache(episode_idx)
 
         def one(key: str):
             shift = episode_cache["video_from_timestamps"][key]
-            hw = self.videos_hw.get(key, None) if self.videos_hw is not None else None
+            hw = self._stream_hw(key, videos_hw)
             return key, decode_video_frame_groups(
                 episode_cache["video_paths"][key], [[shift + t for t in g] for g in groups[key]],
                 self.tolerance_s, self.video_backend, shape=hw, decoder_cache=self._video_decoder_cache)
@@ -1153,7 +1163,8 @@ class LeRobotTrainingDataset(torch.utils.data.Dataset):
     # ---- Main __getitem__ ----
 
     def __getitem__(self, idx, camera_streams: "set[str] | list[str] | None" = None, *,
-                    video_frames: "dict[str, torch.Tensor] | None" = None) -> dict:
+                    video_frames: "dict[str, torch.Tensor] | None" = None,
+                    videos_hw: "dict[str, tuple[int, int]] | None" = None) -> dict:
         """``camera_streams``: optional per-call subset of the constructed
         decode streams — only these videos are decoded for this query
         (m3_data per-sample camera selection). Must be a subset of the
@@ -1161,7 +1172,10 @@ class LeRobotTrainingDataset(torch.utils.data.Dataset):
         DataLoader path is unaffected. ``video_frames`` (m3_data segment levers):
         the frames of every decoded stream, already decoded by the caller
         (``decode_video_groups``); used in place of the decode, the rest of the
-        item is built exactly as without it."""
+        item is built exactly as without it. ``videos_hw`` (m3_data per-episode
+        camera maps): per-call decode size {video key: (H, W)}; it replaces the
+        construction-time size for the streams it names (the stream behind a
+        camera slot, and so its size, can change per episode)."""
         abs_idx = idx
 
         ep_idx = self._episode_idx_from_abs_idx(abs_idx)
@@ -1199,7 +1213,7 @@ class LeRobotTrainingDataset(torch.utils.data.Dataset):
             }
 
             if video_frames is None:
-                video_frames = self._query_videos(query_timestamps, episode_cache)
+                video_frames = self._query_videos(query_timestamps, episode_cache, videos_hw)
             elif set(video_frames) != set(query_timestamps):
                 raise ValueError(f"video_frames has streams {sorted(video_frames)}, the query needs "
                                  f"{sorted(query_timestamps)}")
