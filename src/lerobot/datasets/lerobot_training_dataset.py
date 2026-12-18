@@ -301,6 +301,21 @@ def _prefetch_into_page_cache(path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _take_rows(column: "pa.ChunkedArray", rows: list[int]) -> list:
+    """pc.take(column, rows).to_pylist(), taken from the smallest row span that holds rows.
+
+    pq.read_table returns a column in chunks of 131,072 rows, and pc.take on a ChunkedArray with more than
+    one chunk concatenates the WHOLE column first, on every call: one sample then costs time in proportion to the
+    file (93 ms for a 126 MB state column) instead of the rows it reads. The slice is zero-copy, so only the span of
+    the query is ever concatenated. Same values in the same order for any rows (unsorted, repeated).
+    """
+    if not rows:  # unchanged for an empty query (pyarrow refuses the untyped empty index, as before)
+        return pc.take(column, pa.array(rows)).to_pylist()
+    lo = min(rows)
+    span = column.slice(lo, max(rows) - lo + 1)
+    return pc.take(span, pa.array([r - lo for r in rows])).to_pylist()
+
+
 @dataclass
 class _CachedTable:
     """A parquet table loaded into RAM plus an ``abs_index → row_idx`` map.
@@ -1019,8 +1034,8 @@ class LeRobotTrainingDataset(torch.utils.data.Dataset):
 
         for key in self._video_keys:
             if query_indices is not None and key in query_indices:
-                rows = pa.array([cached.abs_to_row[q] for q in query_indices[key]])
-                query_timestamps[key] = pc.take(ts_col, rows).to_pylist()
+                rows = [cached.abs_to_row[q] for q in query_indices[key]]
+                query_timestamps[key] = _take_rows(ts_col, rows)
             else:
                 query_timestamps[key] = [current_ts]
 
@@ -1037,8 +1052,8 @@ class LeRobotTrainingDataset(torch.utils.data.Dataset):
             if key in self._video_keys:
                 continue
 
-            rows = pa.array([cached.abs_to_row[q] for q in q_idx_list])
-            taken = pc.take(cached.table[key], rows).to_pylist()
+            rows = [cached.abs_to_row[q] for q in q_idx_list]
+            taken = _take_rows(cached.table[key], rows)
             result[key] = torch.tensor(taken)
 
         return result
